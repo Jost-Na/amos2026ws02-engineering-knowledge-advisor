@@ -19,8 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from api.router_files import v1_files_router
 from api.router_records import v1_records_router
-from config.settings import DEFAULT_EMBEDDING_DIMENSIONS
-from db import ModelBase, TableName, get_tables
+from db import ModelBase, TableName
 from db.session import create_sessionmaker
 from handler.exception_handler import register
 from handler.service_exception_handler import register as register_service
@@ -100,7 +99,6 @@ class FakeStorage(ObjectStorage):
 @pytest.fixture
 def sync_engine() -> Iterator[Engine]:
     engine: Engine = create_engine(URL)
-    get_tables(DEFAULT_EMBEDDING_DIMENSIONS)
     with engine.begin() as conn:
         for name in TableName:
             conn.execute(text(f'DROP TABLE IF EXISTS "{name}" CASCADE'))
@@ -126,14 +124,13 @@ def client(storage: FakeStorage) -> Iterator[TestClient]:
         app.state.ograg = OgRagService(
             ontology,
             PgRecordStore(
-                engine,
-                get_tables(DEFAULT_EMBEDDING_DIMENSIONS),
+                app.state.sessions,
                 identity_property_names=ontology.get_identity_property_names(),
             ),
         )
         app.state.catalog = CatalogService(
             app.state.ograg,
-            PgUploadStore(get_tables(DEFAULT_EMBEDDING_DIMENSIONS)),
+            PgUploadStore(),
             storage,
         )
         try:
@@ -285,18 +282,18 @@ def test_a_file_is_uploaded_with_a_form_and_completed(
     completed: Response = complete(client, file_id)
     assert completed.status_code == 202
     assert (completed.json()["status"], completed.json()["sizeBytes"]) == (
-        "processing",
+        "queued",
         SIZE,
     )
     # repeating it returns the current state
-    assert complete(client, file_id).json()["status"] == "processing"
+    assert complete(client, file_id).json()["status"] == "queued"
     assert_problem(ask_form(client, file_id), 409, "upload_exists")
 
     renamed: Response = client.patch(
         f"{RECORDS_URL}/{file_id}", json={"name": "tray-v2.step"}
     )
     assert renamed.status_code == 200
-    assert get_view(client, file_id)["status"] == "processing"
+    assert get_view(client, file_id)["status"] == "queued"
 
 
 def test_completing_a_mismatched_upload_fails_the_file_and_deletes_its_object(
@@ -421,7 +418,7 @@ def test_the_tree_and_the_ancestors_read_every_level_from_postgres(
         child["record"]["@id"]: child for child in machine["children"]
     }
     assert set(by_id) == {group_id, file_id}
-    assert by_id[file_id]["status"] == "processing"
+    assert by_id[file_id]["status"] == "queued"
     assert "status" not in by_id[group_id]
     [inner] = by_id[group_id]["children"]
     assert (inner["record"]["@id"], inner["children"]) == (inner_id, [])

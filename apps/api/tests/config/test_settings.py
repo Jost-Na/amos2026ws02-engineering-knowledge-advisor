@@ -6,6 +6,9 @@ from pydantic import ValidationError
 
 from config.settings import (
     DEFAULT_EMBEDDING_DIMENSIONS,
+    DEFAULT_EMBEDDING_MODEL,
+    CadQueueSettings,
+    SchemaSettings,
     SearchSettings,
     Settings,
     get_settings,
@@ -120,14 +123,26 @@ def test_embedding_dim_defaults_to_embedding_model(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.delenv("API_EMBEDDING_DIMENSIONS", raising=False)
-    assert Settings().embedding_dimensions == DEFAULT_EMBEDDING_DIMENSIONS  # pyright: ignore[reportCallIssue]
+    assert SchemaSettings().embedding_dimensions == DEFAULT_EMBEDDING_DIMENSIONS
+
+
+def test_embedding_model_defaults_to_fastembed_model(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("API_EMBEDDING_MODEL", raising=False)
+    assert Settings().embedding_model == DEFAULT_EMBEDDING_MODEL  # pyright: ignore[reportCallIssue]
+
+
+def test_embedding_model_comes_from_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("API_EMBEDDING_MODEL", "test/model")
+    assert Settings().embedding_model == "test/model"  # pyright: ignore[reportCallIssue]
 
 
 def test_embedding_dim_come_from_env(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("API_EMBEDDING_DIMENSIONS", "1024")
-    assert Settings().embedding_dimensions == 1024  # pyright: ignore[reportCallIssue]
+    assert SchemaSettings().embedding_dimensions == 1024
 
 
 @pytest.mark.parametrize("dimensions", ["0", "-42", "asdf"])
@@ -136,11 +151,29 @@ def test_embedding_dim_must_be_positive(
 ):
     monkeypatch.setenv("API_EMBEDDING_DIMENSIONS", dimensions)
     with pytest.raises(ValidationError):
-        Settings()  # pyright: ignore[reportCallIssue]
+        SchemaSettings()
 
 
 def test_search_settings_have_defaults():
     assert Settings().search == SearchSettings()  # pyright: ignore[reportCallIssue]
+
+
+def test_cad_queue_settings_default_to_one_job():
+    assert Settings().cad_queue == CadQueueSettings()  # pyright: ignore[reportCallIssue]
+
+
+def test_cad_queue_settings_come_from_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("API_CAD_QUEUE__MAX_CONCURRENT_JOBS", "3")
+    assert Settings().cad_queue.max_concurrent_jobs == 3  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "invalid"])
+def test_cad_queue_settings_reject_invalid_limits(
+    monkeypatch: pytest.MonkeyPatch, value: str
+):
+    monkeypatch.setenv("API_CAD_QUEUE__MAX_CONCURRENT_JOBS", value)
+    with pytest.raises(ValidationError):
+        Settings()  # pyright: ignore[reportCallIssue]
 
 
 def test_search_settings_from_env(

@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from helpers import assert_mentions
 from httpx2 import Response
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.router_files import v1_files_router
 from api.router_records import v1_records_router
@@ -25,7 +26,7 @@ PROBLEM_JSON: str = "application/problem+json"
 FASTAPI_DEFAULT_200: str = (
     "Successful Response"  # description FastAPI uses if none is given
 )
-SESSION: str = "the request's session"
+SESSION = AsyncSession()
 RECORDS_URL: str = "/api/v1/records"
 MACHINE_ID: str = "RC-01"
 GROUP_ID: str = "AG-1"
@@ -78,7 +79,7 @@ def app(service: OgRagService, catalog: CatalogService) -> FastAPI:
     app.state.ograg = service
     app.state.catalog = catalog
 
-    async def session() -> AsyncGenerator[str]:
+    async def session() -> AsyncGenerator[AsyncSession]:
         yield SESSION
 
     app.dependency_overrides[get_session] = session
@@ -435,7 +436,7 @@ def test_records_are_filtered_by_class_and_parent(
 
 
 def test_include_wraps_each_record_with_its_status_and_children(
-    client: TestClient, service: OgRagService
+    client: TestClient, service: OgRagService, catalog: CatalogService
 ):
     seed_machine_and_group(service)
     put_record(client, "CF-1", CAD_FILE)
@@ -482,6 +483,38 @@ def test_include_wraps_each_record_with_its_status_and_children(
         f"{RECORDS_URL}?cls=AssemblyGroup&include=children"
     ).json()
     assert groups[0]["children"] == []
+
+
+def test_queue_position_is_returned_for_waiting_uploads_only(
+    client: TestClient,
+    service: OgRagService,
+    catalog: CatalogService,
+):
+    seed_machine_and_group(service)
+    put_record(client, "CF-1", CAD_FILE)
+    client.post(f"{RECORDS_URL}/CF-1/upload-form", json={"size": 300})
+    assert isinstance(catalog.uploads, MemoryUploadStore)
+    upload: Upload = catalog.uploads.uploads["CF-1"]
+    catalog.uploads.uploads["CF-1"] = replace(
+        upload, status=UploadStatus.QUEUED, queued_at=upload.updated_at
+    )
+
+    file_view: dict[str, Any] = client.get(
+        f"{RECORDS_URL}/CF-1?include=status,upload"
+    ).json()
+    machine_view: dict[str, Any] = client.get(
+        f"{RECORDS_URL}/{MACHINE_ID}?include=status"
+    ).json()
+    assert file_view["upload"]["queuePosition"] == 1
+    assert machine_view["queuePosition"] == 1
+
+    catalog.uploads.uploads["CF-1"] = replace(
+        catalog.uploads.uploads["CF-1"], status=UploadStatus.PROCESSING
+    )
+    file_view = client.get(f"{RECORDS_URL}/CF-1?include=status,upload").json()
+    machine_view = client.get(f"{RECORDS_URL}/{MACHINE_ID}?include=status").json()
+    assert "queuePosition" not in file_view["upload"]
+    assert "queuePosition" not in machine_view
 
 
 def test_a_list_reads_its_includes_once_for_all_records(
@@ -620,7 +653,7 @@ def test_a_file_record_is_uploaded_with_a_form_and_completed(
     assert completed.status_code == 202
     assert (completed.json()["id"], completed.json()["status"]) == (
         "CF-1",
-        "processing",
+        "queued",
     )
 
     again: Response = client.post(f"{RECORDS_URL}/CF-1/upload-form", json={"size": 1})
@@ -767,7 +800,8 @@ def test_a_ready_file_without_model_has_no_model(
 
 
 @pytest.mark.parametrize(
-    "status", [None, UploadStatus.UPLOADING, UploadStatus.PROCESSING]
+    "status",
+    [None, UploadStatus.UPLOADING, UploadStatus.QUEUED, UploadStatus.PROCESSING],
 )
 def test_the_model_of_a_file_not_ready_is_a_conflict(
     client: TestClient,
@@ -819,7 +853,7 @@ def test_the_up_axis_of_a_ready_file_is_changed_for_every_reader(
     assert_problem(client.patch(UPLOAD_URL, json={"upAxis": "W"}), 422)
 
 
-@pytest.mark.parametrize("status", [None, UploadStatus.PROCESSING])
+@pytest.mark.parametrize("status", [None, UploadStatus.QUEUED, UploadStatus.PROCESSING])
 def test_the_up_axis_of_a_file_not_ready_is_a_conflict(
     client: TestClient,
     service: OgRagService,

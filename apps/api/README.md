@@ -9,6 +9,7 @@ FastAPI backend. Requires Python 3.13 and [uv](https://docs.astral.sh/uv/).
 | `API_PROFILE`                        | `dev`, `prod`                                                                     | `dev`           |
 | `API_DATABASE_URL`                   | `postgresql+psycopg://user:pw@host/db`                                            | none (required) |
 | `API_ONTOLOGY_PATH`                  | JSON-LD ontology file                                                             | none (required) |
+| `API_CAD_QUEUE__MAX_CONCURRENT_JOBS` | positive integer; maximum concurrent CAD imports across worker processes          | `1`             |
 | `API_EMBEDDING_DIMENSIONS`           | embedding model vector dimensionality                                             | `768`           |
 | `API_SEARCH__TOP_K`                  | relevant hypernodes: values (from the candidates) + keys closest in meaning, each | `10`            |
 | `API_SEARCH__MAX_EDGES`              | facts given to the LLM as context                                                 | `8`             |
@@ -55,7 +56,7 @@ uv run --project apps/api pytest                  # tests only
 uv run --project apps/api --env-file .env pytest  # tests only (with env vars)
 ```
 
-Postgres tests `tests/test_pg.py` run only when the environment variable `API_TEST_DATABASE_URL` is set. Test database is wiped on test run.
+Postgres tests `tests/services/postgres/test_pg.py` run only when the environment variable `API_TEST_DATABASE_URL` is set. Test database is wiped on test run.
 
 ## Database
 
@@ -67,7 +68,8 @@ uv run --project apps/api alembic -c apps/api/alembic.ini revision --autogenerat
 uv run --project apps/api alembic -c apps/api/alembic.ini check                                       # models and migrations agree
 ```
 
-Table, column, index and constraint names live in `src/db/names.py`. Tables live in `src/db/tables.py`.
+Table, column, index and constraint names live in `src/db/names.py`. Tables live in `src/db/models.py` with one declarative model per table.
+Enums define names for columns, tables, indices, row-dict keys. Model attributes are for queries.
 
 The `ograg_*` tables hold the OG-RAG hypergraph derived from `records`. Their vector size is `API_EMBEDDING_DIMENSIONS` (default 768 for `intfloat/multilingual-e5-base`). Changing it after the table has been created requires a migration of the vector column and its indexes. The hypergraph tables are not a backup priority.
 
@@ -75,8 +77,9 @@ Text columns: `String` (`varchar` without a length) for ids and short values, `T
 
 To rename a table or column:
 1. Change the enum value in `db/names.py`.
-2. Add a new revision that renames (`op.alter_column(table, old, new_column_name=new)`, `op.rename_table(old, new)`). Autogenerate writes DROP + ADD, which loses the data.
-3. Run `alembic check`.
+2. Rename the model attribute in `db/models.py` and its uses in queries.
+3. Add a new revision that renames (`op.alter_column(table, old, new_column_name=new)`, `op.rename_table(old, new)`). Autogenerate writes DROP + ADD, which loses the data.
+4. Run `alembic check`.
 
 ## Knowledge Records
 
@@ -121,7 +124,7 @@ A record of a class marked `og:file` (CadFile) carries one file, upload state in
 1. `POST /records` creates the record without file (status `empty`).
 2. `POST /records/{id}/upload-form` with `{"size": ...}` returns a presigned form.
 3. Client posts the file straight to S3 based on form, then `POST /records/{id}/complete`.
-4. Worker checks the file and imports its assembly tree: `processing`, then `ready` or `failed` with an error code.
+4. The file waits in the PostgreSQL-backed CAD queue (`queued`), then the worker checks it and imports its assembly tree (`processing`), then `ready` or `failed` with an error code. The API returns a 1-based `queuePosition` for queued jobs; it is omitted for jobs that are not waiting.
 
 `PATCH /records/{id}/upload` with `{"upAxis": "Y"}` sets the axis shown upwards in the 3D view of a `ready` file, for every user (default `Z`).
 
@@ -130,6 +133,8 @@ A record of a class marked `og:file` (CadFile) carries one file, upload state in
 Uploaded files are stored in S3 (MinIO in Docker). The `migrate` service applies the migrations, then creates the bucket if it does not exist yet (`python -m services.s3`).
 
 The `cad-file-worker` service (`python -m cad_file_worker`, code in `src/cad_file_worker/`) checks the uploaded STEP files, parses them in a child process and imports their assembly tree under the machine, and, every hour, deletes abandoned uploads and orphan objects, but their records stay. It touches `/tmp/cad-file-worker-heartbeat` every 10 s, and the container is reported unhealthy when the file is older than one minute.
+
+`API_CAD_QUEUE__MAX_CONCURRENT_JOBS` limits the number of CAD imports running at once. The default `1` processes jobs sequentially; any positive integer greater than `1` permits that many concurrent jobs. PostgreSQL coordinates claims across worker processes and containers, preserves FIFO order, and recovers jobs left `processing` after a worker stops. Set the same value on every worker that uses the database. For resource-constrained hardware, keep the value at `1` (for example, `API_CAD_QUEUE__MAX_CONCURRENT_JOBS=1` in `.env`).
 
 ## LLM integration
 
