@@ -292,6 +292,21 @@ class PgGraphStore(GraphStore):
             return list((await session.scalars(stmt)).all())
 
     @override
+    async def get_fact_ids_by_anchor_ids(self, anchor_ids: Sequence[str]) -> list[int]:
+        if not anchor_ids:
+            return []
+        stmt: Select[int] = (
+            select(FactModel.id)
+            .where(
+                Conditions.match_any(FactModel.anchor_id, anchor_ids),
+                FactModel.lane == Lane.FACT.value,
+            )
+            .order_by(FactModel.id)
+        )
+        async with get_transaction(self.sessions, None) as session:
+            return list((await session.scalars(stmt)).all())
+
+    @override
     async def prune_nodes(self, tx: Tx | None = None) -> int:
         async with get_transaction(self.sessions, tx) as session:
             result: CursorResult = cast(

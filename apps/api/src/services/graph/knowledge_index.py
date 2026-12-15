@@ -23,7 +23,7 @@ from services import (
     VectorKind,
     VectorStore,
 )
-from services.graph.fact_selector import select_facts
+from services.graph.fact_selector import expand_facts_by_anchor, select_facts
 from services.graph.graph_builder import GraphBuilder, PropertyPair, VectorBatch
 from services.ograg.ontology import Ontology, Property
 from services.postgres.index_queue import PgIndexQueue
@@ -233,6 +233,28 @@ class PgKnowledgeIndex(KnowledgeIndex):
         selected: list[FactView] = select_facts(
             candidates, matched_pairs, settings.max_edges
         )
+        if len(selected) < settings.max_edges:
+            anchor_ids: list[str] = sorted(
+                {fact.anchor_id for fact in selected if fact.anchor_id is not None}
+            )
+            anchor_fact_ids: list[int] = await self.graph.get_fact_ids_by_anchor_ids(
+                anchor_ids
+            )
+            candidate_ids: set[int] = {fact.id for fact in candidates}
+            missing_anchor_fact_ids: list[int] = [
+                fact_id for fact_id in anchor_fact_ids if fact_id not in candidate_ids
+            ]
+            additional_anchor_facts: list[FactView] = (
+                await self.graph.get_facts(missing_anchor_fact_ids)
+                if missing_anchor_fact_ids
+                else []
+            )
+            selected = expand_facts_by_anchor(
+                selected,
+                [*candidates, *additional_anchor_facts],
+                matched_pairs,
+                settings.max_edges,
+            )
         return Retrieval(selected, best_similarity, best_lexical)
 
     @staticmethod
