@@ -77,8 +77,7 @@ class SearchSettings(BaseModel):
     """Knowledge search settings that can be configured with ``API_SEARCH__*``.
 
     Attributes:
-        top_k: count of hypernodes taken by value and by key similarity per search request (``k``).
-               ``top_k`` closest in meaning for hypernode value from the ``candidate_pool`` + up to ``top_k`` closest in meaning for hypernode key from separate search.
+        top_k: maximum number of candidates retained from each semantic or lexical search before merging them.
         max_edges: count of facts (hyperedges) given to the LLM as context (``L``).
         candidate_pool: count of value embedding hits fetched from the vector store per search request, at least ``top_k``.
 
