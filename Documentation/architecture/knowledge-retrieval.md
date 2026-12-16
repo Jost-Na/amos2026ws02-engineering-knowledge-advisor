@@ -47,7 +47,7 @@
 
 - [arXiv:2412.15235](https://arxiv.org/abs/2412.15235), [GitHub: `microsoft/ograg2`](https://github.com/microsoft/ograg2)
 - unit of retrieval is an ontology-shaped fact
-- facts also carry identity information of what the fact is about
+- facts also carry identity information of what the fact is about, copied from parents and grandparents
 - set cover chooses facts that together cover all the matched keys and values of the request
 - **Additions to paper:**
   * **Gate 1:**
@@ -132,7 +132,7 @@
 |------------------------|-------------------------------------------------------------------------------|
 | `og:record`            | Marker: class is stored as records                                            |
 | `og:anchor`            | The class search results are grouped by                                       |
-| `og:identity`          | Marker: property is copied as context into facts of linking records           |
+| `og:identity`          | Marker: property is copied as context into facts up to two parent links below |
 | `og:edgeType` `parent` | Link to the record's parent: which records a fact's context comes from        |
 | `og:search`            | Enum: `semantic` (embedded), `lexical` (spelling), `filter` (numbers)         |
 | `og:provenance`        | Marker: property holds the document ID a record was extracted from            |
