@@ -24,7 +24,7 @@ from services import (
     VectorKind,
     VectorStore,
 )
-from services.graph.fact_selector import expand_facts_by_anchor, select_facts
+from services.graph.fact_selector import add_facts_sharing_matches, select_facts
 from services.graph.graph_builder import GraphBuilder, PropertyPair, VectorBatch
 from services.ograg.ontology import Ontology, Property
 from services.postgres.index_queue import PgIndexQueue
@@ -257,44 +257,8 @@ class PgKnowledgeIndex(KnowledgeIndex):
         selected: list[FactView] = select_facts(
             candidates, matched_pairs, settings.max_edges
         )
-        return await self._expand_anchor_context(
+        return add_facts_sharing_matches(
             selected, candidates, matched_pairs, settings.max_edges
-        )
-
-    async def _expand_anchor_context(
-        self,
-        selected: list[FactView],
-        candidates: Sequence[FactView],
-        matched_pairs: set[tuple[str, str]],
-        max_edges: int,
-    ) -> list[FactView]:
-        """Load any missing facts attached to selected anchors within the edge limit."""
-        if len(selected) >= max_edges:
-            return selected
-
-        anchor_ids: list[str] = sorted(
-            {fact.anchor_id for fact in selected if fact.anchor_id is not None}
-        )
-        if not anchor_ids:
-            return selected
-
-        anchor_fact_ids: list[int] = await self.graph.get_fact_ids_by_anchor_ids(
-            anchor_ids
-        )
-        candidate_ids: set[int] = {fact.id for fact in candidates}
-        missing_anchor_fact_ids: list[int] = [
-            fact_id for fact_id in anchor_fact_ids if fact_id not in candidate_ids
-        ]
-        additional_anchor_facts: list[FactView] = (
-            await self.graph.get_facts(missing_anchor_fact_ids)
-            if missing_anchor_fact_ids
-            else []
-        )
-        return expand_facts_by_anchor(
-            selected,
-            [*candidates, *additional_anchor_facts],
-            matched_pairs,
-            max_edges,
         )
 
     @staticmethod

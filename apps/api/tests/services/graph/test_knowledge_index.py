@@ -91,9 +91,6 @@ class GraphStoreSpy:
             )
         )
 
-    async def get_fact_ids_by_anchor_ids(self, anchor_ids: Sequence[str]) -> list[int]:
-        return [fact.id for fact in self.facts.values() if fact.anchor_id in anchor_ids]
-
     async def get_facts(self, fact_ids: Sequence[int]) -> list[FactView]:
         self.fact_calls.append(list(fact_ids))
         return [self.facts[fact_id] for fact_id in fact_ids if fact_id in self.facts]
@@ -251,7 +248,7 @@ async def test_index_records_indexes_linked_records_and_parent_identity() -> Non
     assert "1.25" not in value_texts
 
 
-async def test_retrieve_facts_uses_semantic_matches_with_set_cover() -> None:
+async def test_retrieve_facts_includes_facts_sharing_identity_matches() -> None:
     ontology: Ontology = load_ontology()
     records = RecordStoreSpy()
     graph = GraphStoreSpy()

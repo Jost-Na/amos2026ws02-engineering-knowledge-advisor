@@ -141,11 +141,6 @@ class GraphStore(Protocol):
         ...
 
     @abstractmethod
-    async def get_fact_ids_by_anchor_ids(self, anchor_ids: Sequence[str]) -> list[int]:
-        """Returns fact-lane facts attached to any of the given anchors."""
-        ...
-
-    @abstractmethod
     async def prune_nodes(self, tx: Tx | None = None) -> int:
         """Deletes floating hypernodes no fact references and returns delete count. Run in ``tx`` or its own transaction, never inside a write."""
         ...
