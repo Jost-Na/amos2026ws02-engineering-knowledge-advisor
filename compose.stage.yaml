@@ -1,5 +1,16 @@
 name: engineering-knowledge-advisor-stage
 
+x-security-defaults: &security-defaults
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 x-api-environment: &api-environment
   API_PROFILE: prod
   API_MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-5368709120} # 5GB Default
@@ -13,10 +24,10 @@ x-api-environment: &api-environment
   API_SEARCH__MIN_SIMILARITY: ${API_SEARCH__MIN_SIMILARITY:-}
   API_SEARCH__LEXICAL_MIN_SIMILARITY: ${API_SEARCH__LEXICAL_MIN_SIMILARITY:-}
   API_S3_ENDPOINT_URL: http://minio:9000
-  API_S3_BUCKET: ${S3_BUCKET}
+  API_S3_BUCKET: ${API_S3_BUCKET}
   API_S3_ACCESS_KEY: ${MINIO_ROOT_USER}
   API_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
-  API_S3_REGION: ${S3_REGION}
+  API_S3_REGION: ${API_S3_REGION}
   API_S3_PUBLIC_URL: /storage
 
 x-llm-environment: &llm-environment
@@ -63,32 +74,33 @@ x-llm-environment: &llm-environment
   API_LLM_AZURE_OPENAI__MODELS: "${API_LLM_AZURE_OPENAI__MODELS:-[]}"
   API_LLM_AZURE_OPENAI__TIMEOUT_SECONDS: ${API_LLM_AZURE_OPENAI__TIMEOUT_SECONDS:-}
   API_LLM_AZURE_OPENAI__OPTIONS: "${API_LLM_AZURE_OPENAI__OPTIONS:-{}}"
-  API_LLM_HETZNER__ENABLED: ${API_LLM_HETZNER__ENABLED:-false}
-  API_LLM_HETZNER__API_KEY: ${API_LLM_HETZNER__API_KEY:-}
-  API_LLM_HETZNER__BASE_URL: ${API_LLM_HETZNER__BASE_URL:-}
-  API_LLM_HETZNER__DEFAULT_MODEL: ${API_LLM_HETZNER__DEFAULT_MODEL:-}
-  API_LLM_HETZNER__MODELS: "${API_LLM_HETZNER__MODELS:-[]}"
-  API_LLM_HETZNER__TIMEOUT_SECONDS: ${API_LLM_HETZNER__TIMEOUT_SECONDS:-}
-  API_LLM_HETZNER__OPTIONS: "${API_LLM_HETZNER__OPTIONS:-{}}"
 
 x-api-application-environment: &api-application-environment
   <<: [*api-environment, *llm-environment]
 
 services:
   web:
-    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER}/${WEB_IMAGE_NAME:-engineering-knowledge-advisor-web}:${IMAGE_TAG:-development}
+    <<: *security-defaults
+    cap_add:
+      - NET_BIND_SERVICE
+      - CHOWN
+      - SETUID
+      - SETGID
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER}/${WEB_IMAGE_NAME:-engineering-knowledge-advisor-web}:${IMAGE_TAG:-latest}
     ports:
       - "127.0.0.1:${WEB_PORT:-8080}:80"
     environment:
-      S3_BUCKET: ${S3_BUCKET}
+      S3_BUCKET: ${API_S3_BUCKET}
       MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-5368709120}
     depends_on:
       api:
         condition: service_healthy
+    mem_limit: 64m
     restart: unless-stopped
 
   api:
-    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER}/${API_IMAGE_NAME:-engineering-knowledge-advisor-api}:${IMAGE_TAG:-development}
+    <<: *security-defaults
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER}/${API_IMAGE_NAME:-engineering-knowledge-advisor-api}:${IMAGE_TAG:-latest}
     environment: *api-application-environment
     depends_on:
       db:
@@ -97,6 +109,7 @@ services:
         condition: service_completed_successfully
       minio:
         condition: service_started
+    mem_limit: 256m
     healthcheck:
       test:
         - CMD
@@ -113,6 +126,13 @@ services:
     restart: unless-stopped
 
   db:
+    <<: *security-defaults
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
     image: pgvector/pgvector:pg16
     # logs every lock wait longer than deadlock_timeout (1 s), to find contention before it deadlocks
     command: ["postgres", "-c", "log_lock_waits=on"]
@@ -122,6 +142,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    mem_limit: 128m
     healthcheck:
       test:
         - CMD-SHELL
@@ -132,7 +153,8 @@ services:
     restart: unless-stopped
 
   migrate:
-    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER}/${API_IMAGE_NAME:-engineering-knowledge-advisor-api}:${IMAGE_TAG:-development}
+    <<: *security-defaults
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER}/${API_IMAGE_NAME:-engineering-knowledge-advisor-api}:${IMAGE_TAG:-latest}
     # Also creates the storage bucket when it does not exist yet
     command:
       - sh
@@ -144,10 +166,12 @@ services:
         condition: service_healthy
       minio:
         condition: service_started
+    mem_limit: 512m
     restart: "no"
 
   worker:
-    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER}/${API_IMAGE_NAME:-engineering-knowledge-advisor-api}:${IMAGE_TAG:-development}
+    <<: *security-defaults
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER}/${API_IMAGE_NAME:-engineering-knowledge-advisor-api}:${IMAGE_TAG:-latest}
     command: ["uv", "run", "--no-sync", "python", "-m", "worker"]
     environment: *api-environment
     depends_on:
@@ -155,18 +179,16 @@ services:
         condition: service_completed_successfully
     healthcheck:
       # The worker touches this file at least every 10 s while its loop is alive
-      test:
-        [
-          "CMD-SHELL",
-          "find /tmp/worker-heartbeat -mmin -1 | grep -q .",
-        ]
+      test: ["CMD-SHELL", "find /tmp/worker-heartbeat -mmin -1 | grep -q ."]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
+    mem_limit: 2200m
     restart: unless-stopped
 
   minio:
+    <<: *security-defaults
     image: chainguard/minio:latest
     command: server /data --console-address ":9001"
     environment:
@@ -174,6 +196,7 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
     volumes:
       - minio_data:/data
+    mem_limit: 256m
     restart: unless-stopped
 
 volumes:

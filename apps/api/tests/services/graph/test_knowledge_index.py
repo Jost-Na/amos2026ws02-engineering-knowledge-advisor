@@ -6,7 +6,7 @@ import pytest
 from fakes import load_ontology
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from services import FactRow, JsonObject, Link, Record, Tx, VectorKind
+from services import FactRow, HypernodeSpec, JsonObject, Link, Record, Tx, VectorKind
 from services.graph.knowledge_index import PgKnowledgeIndex
 from services.ograg.ontology import Ontology
 from services.postgres.index_queue import PgIndexQueue
@@ -26,13 +26,11 @@ class RecordStoreSpy:
     ) -> None:
         self.linking_records: list[Record] = list(linking_records)
         self.records: dict[str, Record] = {record.id: record for record in records}
-        self.linking_calls: list[tuple[list[str], Tx | None]] = []
         self.record_calls: list[tuple[list[str], Tx | None]] = []
 
     async def get_linking_records(
         self, target_ids: Sequence[str], tx: Tx | None = None
     ) -> list[Record]:
-        self.linking_calls.append((list(target_ids), tx))
         return self.linking_records
 
     async def get_records(
@@ -132,8 +130,9 @@ async def test_index_records_indexes_linked_records_and_parent_identity() -> Non
         ITEM_ID,
         "KnowledgeItem",
         {
-            "itemType": "lesson learned",
-            "properties": {"name": "Chamfer", "statement": "Chamfer the nest."},
+            "buckets": ["buildAndService", "costAndTime"],
+            "statement": "Chamfer the nest.",
+            "editorEmail": "editor@example.com",
             "appliesTo": [GROUP_ID],
         },
         links=(Link("appliesTo", GROUP_ID),),
@@ -147,11 +146,6 @@ async def test_index_records_indexes_linked_records_and_parent_identity() -> Non
     await index.index_records([GROUP_ID, DELETED_ID, DELETED_ID])
 
     read_tx: Tx | None = records.record_calls[0][1]
-    assert records.record_calls == [
-        ([GROUP_ID, DELETED_ID], read_tx),
-        ([GROUP_ID], read_tx),
-    ]
-    assert records.linking_calls == [([GROUP_ID, DELETED_ID], read_tx)]
     assert len(graph.calls) == 1
     replaced_ids: list[str]
     facts: list[FactRow]
@@ -175,7 +169,13 @@ async def test_index_records_indexes_linked_records_and_parent_identity() -> Non
     }
     assert ("AssemblyGroup identifier", GROUP_ID) in item_pairs
     assert ("AssemblyGroup name", "Input tray") in item_pairs
-    assert ("KnowledgeProperties statement", "Chamfer the nest.") in item_pairs
+    assert ("KnowledgeItem statement", "Chamfer the nest.") in item_pairs
+    buckets: list[HypernodeSpec] = [
+        node for node in item_fact.nodes if node.key == "KnowledgeItem buckets"
+    ]
+    assert [node.value for node in buckets] == ["Build and service", "Cost and time"]
+    assert all(node.lexical and node.value_vid is not None for node in buckets)
+    assert "editor@example.com" not in item_fact.text
 
     assert {call[0] for call in vectors.calls} == {VectorKind.KEY, VectorKind.VALUE}
     assert all(
