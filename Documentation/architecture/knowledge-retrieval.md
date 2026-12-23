@@ -11,7 +11,8 @@
   * hypergraph: backend-derived knowledge graph from stored records
   * hyperedges (facts): edges of the knowledge graph connecting hypernodes
   * hypernode: string `key: value` pairing of property name and property value
-  * search picks closest hypernodes to request query and the smallest set of facts that covers them
+  * search picks closest hypernodes to request query and a small set of facts that covers them
+  * facts sharing matched identity hypernodes can add related context, up to the context limit
   * answer generation based on chosen facts only with citations
 - **Search:**
   * semantic:
@@ -51,7 +52,8 @@
 - **Additions to paper:**
   * **Gate 1:**
     - before LLM inference
-    - deterministic refusal to answer if nothing passes a similarity threshold
+    - deterministic refusal to answer if neither semantic nor lexical matches pass their similarity thresholds
+    - up to `top_k` candidates are taken from each semantic and lexical search, then merged before fact selection
   * **Gate 2:**
     - after LLM inference
     - answer must cite at least one given fact
@@ -105,12 +107,15 @@
 - a change saved while its record is being indexed is indexed again
 - one indexer at a time writes the facts, hypernodes and vectors
 - indexer reads committed data, not a serializable snapshot: a round reads many records, so serializable reads would make most concurrent writes retry
-- only the indexing worker loads the embedding model
-- one bad record doesn't hold back the others
-- a record that keeps failing is excluded and reported as missing in the error logs:
-  * retried on its next save or after an hour
-  * index still counts as complete, so one bad record doesn't mark it incomplete forever
-- indexing outage is reported, logs when indexing works again
+- the embedding model is loaded once, in the `embedding` service. The indexing worker and the API (for search queries) call it over the internal network.
+- the indexer sends at most 32 texts per request so searches can run between batches
+- each record is indexed in its own write transaction
+- a failing record is logged with its id, stays queued and is tried again after `retry_seconds`:
+  * logged as an ERROR only when its error changes
+  * tried after newly saved records, failing records take turns
+  * saving the record again ends the pause
+  * index still counts as complete
+- a failed round (e.g. db down) is tried again after the poll interval
 - stalled index is reported
 
 ## Vector Lifecycle
@@ -118,7 +123,7 @@
 - vectors are content-addressed: one vector per `key` or `value` text and embedding model, so identical texts are embedded only once and vectors can be shared
 - vectors don't cascade with records: after records are deleted or changed, unused hypernodes are pruned first, then vectors no hypernode references
 - only the indexer writes and prunes the index, so pruning can't remove a hypernode or vector a running index write needs
-- pruning starts only while no record waits in the queue
+- pruning starts only while no record waits for its first try
 - one partial HNSW index (cosine) per vector kind in `ograg_vectors`
 
 ## Changing the Ontology

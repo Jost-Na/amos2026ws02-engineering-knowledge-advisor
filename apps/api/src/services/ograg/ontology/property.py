@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import NamedTuple
 
 from services.ograg.ontology.names import LITERAL_RANGES, NUMBER_RANGES
 from services.search import SearchMode
@@ -12,6 +13,18 @@ class EdgeType(StrEnum):
     """Link to the record's parent. Losing last one marks the record for review."""
     SIMPLE = "simple"
     """Default link."""
+
+
+@dataclass(frozen=True)
+class EnumEntry:
+    id: str
+    display_name: str
+    comment: str = ""
+
+
+class _DefaultSearchModes(NamedTuple):
+    number: SearchMode | None
+    literal: SearchMode | None
 
 
 @dataclass(frozen=True)
@@ -40,11 +53,17 @@ class Property:
     edge: EdgeType | None = None
     search: tuple[SearchMode, ...] | None = None
     provenance: bool = False
-    allowed: tuple[str, ...] = ()
+    allowed: tuple[str | EnumEntry, ...] = ()
+    multi_value: bool = False
+    required: bool = False
     delete_with_parent: bool = False
     max_per_parent: int | None = None
     display_name: str = ""
     comment: str = ""
+
+    @property
+    def allowed_ids(self) -> tuple[str, ...]:
+        return tuple(v if isinstance(v, str) else v.id for v in self.allowed)
 
     @property
     def is_parent_link(self) -> bool:
@@ -54,11 +73,14 @@ class Property:
     def __post_init__(self) -> None:
         """Sets the default search modes by range when none are given."""
         if self.search is None:
-            object.__setattr__(self, "search", self._get_default_search_modes())
+            modes = self._get_default_search_modes()
+            object.__setattr__(
+                self, "search", tuple(mode for mode in modes if mode is not None)
+            )
 
-    def _get_default_search_modes(self) -> tuple[SearchMode, ...]:
+    def _get_default_search_modes(self) -> _DefaultSearchModes:
         if self.range in NUMBER_RANGES:
-            return (SearchMode.FILTER,)
+            return _DefaultSearchModes(SearchMode.FILTER, None)
         if self.range in LITERAL_RANGES:
-            return (SearchMode.SEMANTIC,)
-        return ()
+            return _DefaultSearchModes(None, SearchMode.SEMANTIC)
+        return _DefaultSearchModes(None, None)

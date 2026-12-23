@@ -11,6 +11,9 @@ import {
     EmptyHeader,
     EmptyTitle,
     Skeleton,
+    useChatDraftPartIds,
+    useChatStartedPartIds,
+    useDiscardChatDraft,
     useIsMobile,
     useSettings,
 } from '@components'
@@ -27,9 +30,8 @@ import { MachineViewerArea } from './components/machine-viewer-area'
 import { PartPanel } from './components/part-panel'
 import { PartTabs } from './components/part-tabs'
 import { useKnowledgeDraftPartIds } from './hooks/use-knowledge-drafts'
-import { NO_INSET, useMachineDesktopLayout } from './hooks/use-machine-desktop-layout'
+import { NO_INSET_STORE, useMachineDesktopLayout } from './hooks/use-machine-desktop-layout'
 import {
-    ancestorIds,
     indexAssembly,
     isWithin,
     occurrencesOf,
@@ -70,10 +72,14 @@ function MachineView({ machineId }: { machineId: string }) {
     })
     const { part } = useSearch({ from: '/machines/$machineId' })
     const navigate = useNavigate({ from: '/machines/$machineId' })
+    const chatDraftIds = useChatDraftPartIds(machineId)
+    const chatStartedIds = useChatStartedPartIds(machineId)
+    const discardChatDraft = useDiscardChatDraft()
     const [partTabs, setPartTabs] = useState(() =>
-        initialPartTabs(part, knowledgeDraftPartIds(machineId)),
+        initialPartTabs(part, [...new Set([...knowledgeDraftPartIds(machineId), ...chatDraftIds])]),
     )
     const draftIds = useKnowledgeDraftPartIds(machineId)
+    const isDirty = (id: string) => draftIds.has(id) || chatDraftIds.has(id)
     const [closingId, setClosingId] = useState<string>()
     const [selectedId, setSelectedId] = useState(part)
     const [frameRequest, setFrameRequest] = useState<FrameRequest>()
@@ -84,7 +90,8 @@ function MachineView({ machineId }: { machineId: string }) {
     const isMobile = useIsMobile()
     const { items } = useCadFileImport()
     const importItem = items.find((item) => item.machineId === machineId)
-    const { containerRef, inset, expandDetails, revealTree, panels } = useMachineDesktopLayout()
+    const { containerRef, insetStore, expandDetails, revealTree, panels } =
+        useMachineDesktopLayout()
     const [drawer, setDrawer] = useState<MachineDrawer>(
         isMobile && part !== undefined ? 'details' : null,
     )
@@ -108,8 +115,9 @@ function MachineView({ machineId }: { machineId: string }) {
 
     if (!isMobile && drawer !== null) setDrawer(null)
 
-    if (partTabs.tabs.some((tab) => tab.preview && draftIds.has(tab.id))) {
-        setPartTabs((current) => [...draftIds].reduce(pinPartTab, current))
+    const keepOpenIds = [...draftIds, ...chatStartedIds]
+    if (partTabs.tabs.some((tab) => tab.preview && keepOpenIds.includes(tab.id))) {
+        setPartTabs((current) => keepOpenIds.reduce((tabs, id) => pinPartTab(tabs, id), current))
     }
     if (closingId !== undefined && closingId !== partTabs.activeId) setClosingId(undefined)
 
@@ -232,7 +240,7 @@ function MachineView({ machineId }: { machineId: string }) {
         if (id !== undefined) showPart(id)
     }
     const closeTab = (id: string) => {
-        if (draftIds.has(id)) {
+        if (isDirty(id)) {
             activateTab(id)
             setClosingId(id)
             return
@@ -301,23 +309,21 @@ function MachineView({ machineId }: { machineId: string }) {
             onAction={runAction}
         />
     )
-    const pathOf = (id: string) => {
-        if (!index) return ''
-        return [id, ...ancestorIds(index.parentIds, id)]
-            .map((ancestor) => index.byId.get(ancestor)?.name ?? '')
-            .reverse()
-            .join(' / ')
-    }
-    const details = (node: AssemblyNode, showName: boolean) => (
+    const details = (
+        node: AssemblyNode,
+        showName: boolean,
+        onKnowledgeChange?: (open: boolean) => void,
+    ) => (
         <PartPanel
             key={node.id}
             node={node}
-            path={pathOf(node.id)}
             machineId={machineId}
             machineName={machine.data.record.name}
             showName={showName}
+            onKnowledgeChange={onKnowledgeChange}
             closing={closingId === node.id}
             onCloseConfirm={() => {
+                discardChatDraft(machineId, node.id)
                 flushSync(() => {
                     setClosingId(undefined)
                     removeTab(node.id)
@@ -331,7 +337,14 @@ function MachineView({ machineId }: { machineId: string }) {
     const tabViews = partTabs.tabs.flatMap((tab) => {
         const node = index?.byId.get(tab.id)
         return node
-            ? [{ ...tab, dirty: draftIds.has(tab.id), name: node.name, path: pathOf(tab.id) }]
+            ? [
+                  {
+                      ...tab,
+                      dirty: isDirty(tab.id),
+                      name: node.name,
+                      path: node.path ?? node.name,
+                  },
+              ]
             : []
     })
 
@@ -339,7 +352,7 @@ function MachineView({ machineId }: { machineId: string }) {
         <div ref={containerRef} className="relative flex-1 overflow-hidden">
             <MachineViewerArea
                 machine={machine.data}
-                inset={isMobile ? NO_INSET : inset}
+                insetStore={isMobile ? NO_INSET_STORE : insetStore}
                 view={view}
                 frameRequest={frameRequest}
                 onPick={pickInView}
@@ -352,7 +365,7 @@ function MachineView({ machineId }: { machineId: string }) {
                     drawer={shownDrawer}
                     selected={selected}
                     tree={treeArea}
-                    details={selected ? details(selected, false) : null}
+                    details={(onChange) => (selected ? details(selected, false, onChange) : null)}
                     onDrawerChange={setDrawer}
                 />
             ) : (

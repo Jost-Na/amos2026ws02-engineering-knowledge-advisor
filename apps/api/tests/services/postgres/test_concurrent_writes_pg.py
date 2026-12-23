@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 
@@ -18,14 +17,13 @@ from test_knowledge_index_pg import create_index
 
 from db import UploadModel
 from db.session import create_sessionmaker
-from services import Link, Record
+from services import Link, QueueEntry, Record, RecordError
 from services.catalog import CatalogService
 from services.catalog.errors import BusyError
 from services.catalog.service import DeletedRecords
 from services.graph.knowledge_index import PgKnowledgeIndex
-from services.index_queue import QueueEntry
 from services.ograg.ontology import Ontology
-from services.ograg.service import OgRagService, RecordError
+from services.ograg.service import OgRagService
 from services.postgres.index_queue import PgIndexQueue
 from services.postgres.record_store import PgRecordStore
 from services.postgres.upload_store import PgUploadStore
@@ -46,14 +44,15 @@ HAND_ID: str = "AI-3"
 CAD_FILE_ID: str = "CF-1"
 GROUP: dict[str, Any] = {
     "@type": "AssemblyGroup",
+    "identifier": GROUP_ID,
     "name": "Gripper",
     "definedIn": MACHINE_ID,
 }
 OTHER_GROUP: dict[str, Any] = {**GROUP, "name": "Feeder"}
 ITEM: dict[str, Any] = {
     "@type": "KnowledgeItem",
-    "itemType": "lesson learned",
-    "properties": {"name": "Chamfer", "statement": "Chamfer the nest."},
+    "buckets": ["buildAndService", "costAndTime"],
+    "statement": "Chamfer the nest.",
     "appliesTo": [GROUP_ID, OTHER_GROUP_ID],
 }
 ARM: dict[str, Any] = {
@@ -81,7 +80,12 @@ RECORDS: dict[str, dict[str, Any]] = {
     },
     ARM_ID: ARM,
     HAND_ID: HAND,
-    CAD_FILE_ID: {"@type": "CadFile", "name": "lathe.step", "partOf": OTHER_MACHINE_ID},
+    CAD_FILE_ID: {
+        "@type": "CadFile",
+        "format": "STEP",
+        "name": "lathe.step",
+        "partOf": OTHER_MACHINE_ID,
+    },
 }
 
 
@@ -103,9 +107,7 @@ async def index_queued_records(engine: AsyncEngine) -> None:
     """Indexes every queued record once, as one round of the indexer."""
     sessions: async_sessionmaker[AsyncSession] = create_sessionmaker(engine)
     index: PgKnowledgeIndex = create_index(sessions)[0]
-    entries: list[QueueEntry] = await PgIndexQueue(sessions).claim_entries(
-        CLAIM_LIMIT, retry_parked_before=datetime.now(UTC)
-    )
+    entries: list[QueueEntry] = await PgIndexQueue(sessions).claim_entries(CLAIM_LIMIT)
     await index.index_records([entry.record_id for entry in entries])
 
 
@@ -140,16 +142,14 @@ def test_a_delete_and_a_write_of_a_linking_record_keep_its_changes():
             await catalog.ograg.upsert_records(RECORDS)
             written, deleted = await run_together(
                 engine,
-                lambda tx: catalog.update_record(
-                    tx, ITEM_ID, {"itemType": "requirement"}
-                ),
+                lambda tx: catalog.update_record(tx, ITEM_ID, {"buckets": ["safety"]}),
                 lambda tx: catalog.delete_record(tx, OTHER_GROUP_ID),
             )
             assert not isinstance(written, Exception)
             assert not isinstance(deleted, Exception)
             item: Record | None = await catalog.ograg.store.get_record(ITEM_ID)
             assert item is not None
-            assert item.graph["itemType"] == "requirement"
+            assert item.graph["buckets"] == ["safety"]
             assert Link("appliesTo", OTHER_GROUP_ID) not in item.links
 
     run_async(check)

@@ -4,17 +4,17 @@ x-api-environment: &api-environment
   API_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
   API_CAD_QUEUE__MAX_CONCURRENT_JOBS: ${API_CAD_QUEUE__MAX_CONCURRENT_JOBS:-1}
   API_ONTOLOGY_PATH: ${API_ONTOLOGY_PATH}
-  API_EMBEDDING_DIMENSIONS: ${API_EMBEDDING_DIMENSIONS:-}
+  API_EMBEDDING_SERVICE_URL: ${API_EMBEDDING_SERVICE_URL:-}
   API_SEARCH__TOP_K: ${API_SEARCH__TOP_K:-}
   API_SEARCH__MAX_EDGES: ${API_SEARCH__MAX_EDGES:-}
   API_SEARCH__CANDIDATE_POOL: ${API_SEARCH__CANDIDATE_POOL:-}
   API_SEARCH__MIN_SIMILARITY: ${API_SEARCH__MIN_SIMILARITY:-}
   API_SEARCH__LEXICAL_MIN_SIMILARITY: ${API_SEARCH__LEXICAL_MIN_SIMILARITY:-}
   API_S3_ENDPOINT_URL: http://minio:9000
-  API_S3_BUCKET: ${S3_BUCKET}
+  API_S3_BUCKET: ${API_S3_BUCKET}
   API_S3_ACCESS_KEY: ${MINIO_ROOT_USER}
   API_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
-  API_S3_REGION: ${S3_REGION}
+  API_S3_REGION: ${API_S3_REGION}
   API_S3_PUBLIC_URL: /storage
 
 x-llm-environment: &llm-environment
@@ -61,13 +61,6 @@ x-llm-environment: &llm-environment
   API_LLM_AZURE_OPENAI__MODELS: "${API_LLM_AZURE_OPENAI__MODELS:-[]}"
   API_LLM_AZURE_OPENAI__TIMEOUT_SECONDS: ${API_LLM_AZURE_OPENAI__TIMEOUT_SECONDS:-}
   API_LLM_AZURE_OPENAI__OPTIONS: "${API_LLM_AZURE_OPENAI__OPTIONS:-{}}"
-  API_LLM_HETZNER__ENABLED: ${API_LLM_HETZNER__ENABLED:-false}
-  API_LLM_HETZNER__API_KEY: ${API_LLM_HETZNER__API_KEY:-}
-  API_LLM_HETZNER__BASE_URL: ${API_LLM_HETZNER__BASE_URL:-}
-  API_LLM_HETZNER__DEFAULT_MODEL: ${API_LLM_HETZNER__DEFAULT_MODEL:-}
-  API_LLM_HETZNER__MODELS: "${API_LLM_HETZNER__MODELS:-[]}"
-  API_LLM_HETZNER__TIMEOUT_SECONDS: ${API_LLM_HETZNER__TIMEOUT_SECONDS:-}
-  API_LLM_HETZNER__OPTIONS: "${API_LLM_HETZNER__OPTIONS:-{}}"
 
 x-api-application-environment: &api-application-environment
   <<: [*api-environment, *llm-environment]
@@ -87,7 +80,7 @@ services:
       WEB_PROFILE: ${WEB_PROFILE:-prod}
       WEB_API_PROXY_TARGET: http://api:8000
       WEB_STORAGE_PROXY_TARGET: http://minio:9000
-      S3_BUCKET: ${S3_BUCKET}
+      S3_BUCKET: ${API_S3_BUCKET}
       MAX_UPLOAD_SIZE_BYTES: ${MAX_UPLOAD_SIZE_BYTES:-5368709120}
     volumes:
       - ./apps/web:/app
@@ -113,6 +106,8 @@ services:
         condition: service_completed_successfully
       minio:
         condition: service_started
+      embedding:
+        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -171,17 +166,36 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      embedding:
+        condition: service_healthy
     healthcheck:
-      # The worker touches this file at least every 10 s while its loop is alive
-      test:
-        [
-          "CMD-SHELL",
-          "find /tmp/worker-heartbeat -mmin -1 | grep -q .",
-        ]
+      # The worker updates a heartbeat file at least every 10 s while its loop is alive
+      test: ["CMD-SHELL", "find \"$(python -c 'import tempfile; print(tempfile.gettempdir())')\" -mindepth 2 -maxdepth 2 -type f -path '*/worker-heartbeat-*/heartbeat' -mmin -1 -uid \"$(id -u)\" | grep -q ."]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
+    restart: unless-stopped
+
+  embedding:
+    image: engineering-knowledge-advisor-api:local
+    pull_policy: never
+    # Loads the embedding model once for the API and the worker. No port is published.
+    command: ["uv", "run", "--no-sync", "python", "-m", "embedding_server"]
+    healthcheck:
+      test:
+        - CMD
+        - uv
+        - run
+        - --no-sync
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+      start_interval: 2s
     restart: unless-stopped
 
   minio:

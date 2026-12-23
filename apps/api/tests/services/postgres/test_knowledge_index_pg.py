@@ -1,6 +1,6 @@
 import asyncio
-from datetime import UTC, datetime
 
+import numpy as np
 from fakes import (
     EMBEDDING_MODEL_NAME,
     FixedEmbeddingService,
@@ -11,6 +11,7 @@ from helpers import get_fact_record_ids, needs_database, open_fresh_tables, run_
 from sqlalchemy import TextClause, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from config.settings import SearchSettings
 from db import FactModel, RecordModel, VectorModel
 from db.session import create_sessionmaker
 from services import GraphStore, JsonObject, Link, Record, VectorKind
@@ -34,6 +35,24 @@ OPEN_TRANSACTIONS: TextClause = text(
 )
 
 
+class QueryFixedEmbeddingService(FixedEmbeddingService):
+    def __init__(self) -> None:
+        self.vectors_by_text: dict[str, np.ndarray] = {}
+
+    async def embed_texts(self, texts: list[str]) -> np.ndarray:
+        vectors: np.ndarray = await super().embed_texts(texts)
+        self.vectors_by_text.update(
+            {text: vector.copy() for text, vector in zip(texts, vectors, strict=True)}
+        )
+        return vectors
+
+    async def embed_query(self, query_text: str) -> np.ndarray:
+        vector: np.ndarray | None = self.vectors_by_text.get(query_text)
+        if vector is not None:
+            return vector.copy()
+        return (await self.embed_texts([query_text]))[0]
+
+
 def make_group(ontology_version: str, name: str) -> Record:
     graph: JsonObject = {
         "identifier": GROUP_ID,
@@ -45,8 +64,8 @@ def make_group(ontology_version: str, name: str) -> Record:
 
 def make_item(ontology_version: str) -> Record:
     graph: JsonObject = {
-        "itemType": "lesson learned",
-        "properties": {"name": "Chamfer", "statement": "Chamfer the nest."},
+        "buckets": ["buildAndService", "costAndTime"],
+        "statement": "Chamfer the nest.",
         "appliesTo": [GROUP_ID],
     }
     return Record(
@@ -123,7 +142,7 @@ def test_knowledge_index_persists_and_replaces_graph_facts_end_to_end() -> None:
             assert item_fact.anchor_id == GROUP_ID
             assert ("AssemblyGroup name", "Input tray") in item_fact.pairs
             assert (
-                "KnowledgeProperties statement",
+                "KnowledgeItem statement",
                 "Chamfer the nest.",
             ) in item_fact.pairs
             assert {row.kind for row in vector_rows} == {
@@ -214,7 +233,7 @@ def test_embedding_holds_no_transaction_or_lock() -> None:
     run_async(check)
 
 
-def test_the_index_is_complete_only_without_pending_rows() -> None:
+def test_the_index_is_complete_without_untried_rows() -> None:
     async def check() -> None:
         async with open_fresh_tables() as engine:
             sessions: async_sessionmaker[AsyncSession] = create_sessionmaker(engine)
@@ -227,13 +246,42 @@ def test_the_index_is_complete_only_without_pending_rows() -> None:
                 await queue.enqueue_records([ITEM_ID], session)
             assert not await index.is_index_complete()
 
-            entry_ids: list[int] = [
-                entry.id
-                for entry in await queue.claim_entries(
-                    1, retry_parked_before=datetime.now(UTC)
-                )
-            ]
-            await queue.park_entries(entry_ids, "failed")
+            entry_ids: list[int] = [entry.id for entry in await queue.claim_entries(1)]
+            await queue.record_error(entry_ids, "failed", 0)
             assert await index.is_index_complete()
+
+    run_async(check)
+
+
+def test_retrieve_facts_searches_postgres_backed_graph_end_to_end() -> None:
+    async def check() -> None:
+        async with open_fresh_tables() as engine:
+            sessions: async_sessionmaker[AsyncSession] = create_sessionmaker(engine)
+            ontology: Ontology = load_ontology()
+            records = PgRecordStore(
+                sessions,
+                identity_property_names=ontology.get_identity_property_names(),
+            )
+            index = PgKnowledgeIndex(
+                sessions,
+                ontology,
+                records,
+                PgGraphStore(sessions),
+                PgVectorStore(sessions),
+                QueryFixedEmbeddingService(),
+                PgIndexQueue(sessions),
+            )
+            group: Record = make_group(ontology.version, "Input tray")
+            item: Record = make_item(ontology.version)
+            await records.save_records([group, item])
+            await index.index_records([group.id, item.id])
+
+            retrieval = await index.retrieve_facts(
+                "Input tray",
+                SearchSettings(top_k=3, candidate_pool=10, max_edges=3),
+            )
+
+            assert retrieval.best_similarity >= SearchSettings().min_similarity
+            assert {fact.record_id for fact in retrieval.facts} == {GROUP_ID, ITEM_ID}
 
     run_async(check)

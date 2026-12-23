@@ -16,7 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Run as a non-root user that owns /app, files are written as this user so no chown layer copies them
 RUN useradd --create-home --uid 1000 appuser \
-    && mkdir /app && chown appuser:appuser /app
+    && mkdir /app \
+    && chown appuser:appuser /app
 USER appuser
 
 # Set the application directory
@@ -34,6 +35,13 @@ COPY --chown=appuser:appuser pyproject.toml uv.lock README.md ./
 RUN --mount=type=cache,target=/home/appuser/.cache/uv,uid=1000,gid=1000 \
     uv sync --frozen --no-dev --no-install-project
 
+# Download the embedding model into the image, before the source so a code change does not download it again
+ENV FASTEMBED_CACHE_PATH=/home/appuser/.cache/fastembed
+COPY --chown=appuser:appuser src/config/embedding.py ./src/config/
+COPY --chown=appuser:appuser src/services/embedding/fastembed_model.py ./src/services/embedding/
+RUN PYTHONPATH=src uv run --no-sync python src/services/embedding/fastembed_model.py
+ENV HF_HUB_OFFLINE=1
+
 # Copy application source and install the project
 COPY --chown=appuser:appuser src ./src
 RUN --mount=type=cache,target=/home/appuser/.cache/uv,uid=1000,gid=1000 \
@@ -41,7 +49,7 @@ RUN --mount=type=cache,target=/home/appuser/.cache/uv,uid=1000,gid=1000 \
 
 # Ontology (API_ONTOLOGY_PATH) and the database migrations
 # (run migrations before starting a new version: uv run --no-sync alembic upgrade head)
-COPY --chown=appuser:appuser ontology_v0.jsonld alembic.ini ./
+COPY --chown=appuser:appuser ontology.jsonld alembic.ini ./
 COPY --chown=appuser:appuser migrations ./migrations
 
 EXPOSE 8000

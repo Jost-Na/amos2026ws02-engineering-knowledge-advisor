@@ -11,13 +11,11 @@ FastAPI backend. Requires Python 3.13 and [uv](https://docs.astral.sh/uv/).
 | `API_DATABASE_URL`                    | `postgresql+psycopg://user:pw@host/db`                                            | none (required) |
 | `API_ONTOLOGY_PATH`                   | JSON-LD ontology file                                                             | none (required) |
 | `API_CAD_QUEUE__MAX_CONCURRENT_JOBS`  | positive integer; maximum concurrent CAD imports across worker processes          | `1`             |
-| `API_INDEXER__POLL_SECONDS`           | pause between index rounds while the queue is empty                               | `1.0`           |
+| `API_INDEXER__POLL_SECONDS`           | pause after an index round that indexed no record                                 | `1.0`           |
 | `API_INDEXER__BATCH_SIZE`             | count of records indexed per round                                                | `50`            |
-| `API_INDEXER__MAX_ATTEMPTS`           | failed attempts after which a record is parked                                    | `3`             |
-| `API_INDEXER__RETRY_PARKED_SECONDS`   | a parked record is retried after this time even if not saved again                | `3600`          |
+| `API_INDEXER__RETRY_SECONDS`          | pause before a failed record is tried again, saving it again ends the pause       | `300`           |
 | `API_INDEXER__PRUNE_INTERVAL_SECONDS` | least time between two prunes of unused hypernodes and vectors                    | `3600`          |
-| `API_INDEXER__REPORT_PARKED_SECONDS`  | time between two logs listing the parked records                                  | `3600`          |
-| `API_EMBEDDING_DIMENSIONS`            | embedding model vector dimensionality                                             | `768`           |
+| `API_EMBEDDING_SERVICE_URL`           | where the API and the worker reach the embedding service                          | `http://embedding:8001` |
 | `API_SEARCH__TOP_K`                   | relevant hypernodes: values (from the candidates) + keys closest in meaning, each | `10`            |
 | `API_SEARCH__MAX_EDGES`               | facts given to the LLM as context                                                 | `8`             |
 | `API_SEARCH__CANDIDATE_POOL`          | nearest value embeddings fetched per request, >= `TOP_K`                          | `50`            |
@@ -78,7 +76,7 @@ uv run --project apps/api alembic -c apps/api/alembic.ini check                 
 Table, column, index and constraint names live in `src/db/names.py`. Tables live in `src/db/models.py` with one declarative model per table.
 Enums define names for columns, tables, indices, row-dict keys. Model attributes are for queries.
 
-The `ograg_*` tables hold the OG-RAG hypergraph derived from `records`. Their vector size is `API_EMBEDDING_DIMENSIONS` (default 768 for `intfloat/multilingual-e5-base`). Changing it after the table has been created requires a migration of the vector column and its indexes. The hypergraph tables are not a backup priority.
+The `ograg_*` tables hold the OG-RAG hypergraph derived from `records`. Their vector size is `EMBEDDING_DIMENSIONS` (768) in `src/config/embedding.py`. The hypergraph tables are not a backup priority.
 
 Text columns: `String` (`varchar` without a length) for ids and short values, `Text` for free form text. Postgres stores both the same way. To set a limit, use `varchar(n)`.
 
@@ -91,7 +89,7 @@ To rename a table or column:
 
 ## Knowledge Records
 
-Loaded on start with the ontology. Invalid ontology stops the start. JSON fields, query and path parameters are camelCase.
+The API loads the ontology at startup and rejects invalid definitions. JSON fields, query and path parameters are camelCase.
 
 | Route                                              | What                                                                                      |
 | -------------------------------------------------- | ----------------------------------------------------------------------------------------- |
@@ -107,7 +105,9 @@ Loaded on start with the ontology. Invalid ontology stops the start. JSON fields
 | `POST /api/v1/records/{id}/upload-form`            | Upload form for the file of an `og:file` record                                           |
 | `POST /api/v1/records/{id}/complete`               | Confirm the upload, queue the file for processing                                         |
 | `GET /api/v1/records/{id}/preview`                 | Preview image (PNG) of the file, `404` without one                                        |
-| `GET /api/v1/ontology`                             | Every class with its properties and annotations                                           |
+| `GET /api/v1/ontology/schema`                      | Every class with its properties and annotations                                           |
+| `GET /api/v1/ontology/buckets`                     | Knowledge buckets in ontology order                                                       |
+
 
 `include=status,children,upload` wraps each record as `{"record": ..., "status": ..., "children": [...], "upload": ...}`:
 
@@ -141,11 +141,14 @@ A record of a class marked `og:file` (CadFile) carries one file, upload state in
 
 Uploaded files are stored in S3 (MinIO in Docker). The `migrate` service applies the migrations, then creates the bucket if it does not exist yet (`python -m services.s3`).
 
-The `worker` service (`python -m worker`, code in `src/worker/`) checks the uploaded STEP files, parses them in a child process and imports their assembly tree under the machine, and, every hour, deletes abandoned uploads and orphan objects, but their records stay. It also runs the indexer, which rebuilds the search facts of saved records from the index queue. It touches `/tmp/worker-heartbeat` every 10 s, and the container is reported unhealthy when the file is older than one minute.
+The `worker` service (`python -m worker`, code in `src/worker/`) checks the uploaded STEP files, parses them in a child process and imports their assembly tree under the machine, and, every hour, deletes abandoned uploads and orphan objects, but their records stay. It also runs the indexer, which rebuilds the search facts of saved records from the index queue. It writes its heartbeat asynchronously to a file in a private temporary directory every 10 s, and the container is reported unhealthy when that file is older than one minute.
+
+The embedding service (`python -m embedding_server`, code in `src/embedding_server/`) holds the embedding model for the indexer and for searches. The model is downloaded into the image at build time and loaded in a few seconds at start.
+To change the model, edit `EMBEDDING_MODEL` and `EMBEDDING_DIMENSIONS` in `src/config/embedding.py`, add a migration for the vector column when the size changes, and rebuild the image.
 
 `API_CAD_QUEUE__MAX_CONCURRENT_JOBS` limits the number of CAD imports running at once. The default `1` processes jobs sequentially; any positive integer greater than `1` permits that many concurrent jobs. PostgreSQL coordinates claims across worker processes and containers, preserves FIFO order, and recovers jobs left `processing` after a worker stops. Set the same value on every worker that uses the database. Workers recognize each other's live connections in `pg_stat_activity`, so all of them must connect as the same database role, or as roles with `pg_read_all_stats`: otherwise a running worker looks gone and its file or indexer lead is taken over. Connect the workers directly, not through a transaction-pooling proxy such as PgBouncer in transaction mode, as a worker's claim lives as long as its connection. For resource-constrained hardware, keep the value at `1` (for example, `API_CAD_QUEUE__MAX_CONCURRENT_JOBS=1` in `.env`).
 
-The indexer logs an ERROR when parking a record and an outage or a stalled leader. Failed attempts are WARNING, the lag, repeated rounds and the recovery INFO.
+The indexer logs an ERROR with the record id when a record fails with a new error, and DEBUG when it fails again with the error kept on its queue rows. A failed round or a stalled leader is an ERROR. A record changed while indexed and the lag are INFO.
 
 ## LLM integration
 
@@ -160,21 +163,19 @@ API_LLM_GOOGLE__API_KEY=<google-api-key>
 API_LLM_GOOGLE__DEFAULT_MODEL=gemini-2.0-flash
 ```
 
-Then POST a request through the API:
+Then ask the agent harness through the API:
 
 ```sh
-curl http://localhost:8080/api/v1/llm/chat \
+curl -N http://localhost:8080/api/v1/llm/answers \
   -H "Content-Type: application/json" \
   -d '{
+    "message": "Explain a gear train.",
     "provider": "google",
-    "model": "gemini-3.6-flash",
-    "messages": [
-      {"role": "user", "content": "Explain a gear train."}
-    ]
+    "model": "gemini-2.0-flash"
   }'
 ```
 
-See [LLM integration](../../Documentation/architecture/llm-integration.md) for chat API, supported providers, environment settings, streaming format, error codes, and extension instructions.
+See [LLM integration](../../Documentation/architecture/llm-integration.md) for the answers API, supported providers, environment settings, streaming format, error codes, and extension instructions.
 
 ## Seed knowledge
 
@@ -191,7 +192,7 @@ uv run --project apps/api python scripts/import_seed_data.py private/seed.jsonl 
 uv run --project apps/api python scripts/import_seed_data.py private/seed.jsonl --machine <identifier or name>
 ```
 
-`--step-file` names the machine after the file, or `--machine` if given. If a machine of that name exists, it is used and the file is not uploaded again; otherwise, or with `--force-create`, the script creates the machine, uploads the STEP file and waits until its assembly tree is processed (at most 15 minutes), as the app does. Without `--step-file`, `--machine` is the identifier or name of an uploaded machine. `--dry-run` prints what would be imported and posts no knowledge items. With `--step-file` it still uploads a machine that does not exist yet, so the items are checked against its assembly groups. `--api-url` sets the API (default `http://localhost:8080/api`, the Docker Compose setup; use `http://localhost:8000` for `uvicorn` run directly).
+`--step-file` must resolve to a file under `private/`; it names the machine after the file, or `--machine` if given. If a machine of that name exists, it is used and the file is not uploaded again; otherwise, or with `--force-create`, the script creates the machine, uploads the STEP file and waits until its assembly tree is processed (at most 15 minutes), as the app does. Without `--step-file`, `--machine` is the identifier or name of an uploaded machine. `--dry-run` prints what would be imported and posts no knowledge items. With `--step-file` it still uploads a machine that does not exist yet, so the items are checked against its assembly groups. `--api-url` sets the API (default `http://localhost:8080/api`, the Docker Compose setup; use `http://localhost:8000` for `uvicorn` run directly).
 
 How an item maps onto a record (`POST /records`, one `KnowledgeItem` per line):
 
@@ -221,8 +222,7 @@ Database IDs are never taken from the file; they are read from the API by name. 
   "identifier": "RC-01",
   "name": "Robot cell",
   "description": "Robot cell for loading anodised aluminium housings",
-  "customer": "Example GmbH",
-  "properties": { "sizeX": 4.2, "sizeY": 3.1, "sizeZ": 2.5 }
+  "customer": "Example GmbH"
 }
 ```
 
@@ -262,11 +262,12 @@ A group is a design, an instance is one placement of it. The instances form the 
   "name": "AG-IT-003:1",
   "instanceOf": "AG-IT-003",
   "rootOf": "RC-01",
-  "properties": { "path": "AG-IT-003:1" }
+  "occurrenceId": "0:1:1:1",
+  "path": "AG-IT-003:1"
 }
 ```
 
-`PUT /records/AI-2`, same for `AI-3` with `AG-IT-003-01:2`
+`PUT /records/AI-2`, for `AI-3` use `AG-IT-003-01:2` in the name and path and `0:1:1:1/0:1:1:1:2` as `occurrenceId`
 
 ```json
 {
@@ -274,7 +275,8 @@ A group is a design, an instance is one placement of it. The instances form the 
   "name": "AG-IT-003-01:1",
   "instanceOf": "AG-IT-003-01",
   "partOf": "AI-1",
-  "properties": { "path": "AG-IT-003:1/AG-IT-003-01:1" }
+  "occurrenceId": "0:1:1:1/0:1:1:1:1",
+  "path": "AG-IT-003:1/AG-IT-003-01:1"
 }
 ```
 
@@ -307,16 +309,9 @@ After upload: `POST /records/CF-RC-01/complete`.
 ```json
 {
   "@type": "KnowledgeItem",
-  "itemType": "lesson learned",
-  "reference": "Walkthrough RC-01",
-  "properties": {
-    "name": "Nest chamfer for anodised parts",
-    "statement": "Chamfer the nest edges, anodised parts jam on sharp edges.",
-    "reasoning": "The anodised layer scratches and the part tilts in the nest.",
-    "consequence": "Parts jam and the cell stops.",
-    "recommendation": "0.5 mm chamfer on all nest edges.",
-    "confidence": "established practice"
-  },
+  "statement": "Chamfer the nest edges by 0.5 mm to prevent anodised parts from jamming.",
+  "buckets": ["process", "problem"],
+  "source": "Walkthrough RC-01",
   "appliesTo": ["AG-IT-003-01"]
 }
 ```
@@ -326,13 +321,8 @@ After upload: `POST /records/CF-RC-01/complete`.
 ```json
 {
   "@type": "KnowledgeItem",
-  "itemType": "design decision",
-  "properties": {
-    "name": "Drawer feeding instead of a conveyor",
-    "statement": "The cell is fed by drawers, not by a conveyor.",
-    "reasoning": "Small batches; the operator refills one drawer while the robot empties the other.",
-    "condition": "Batches below 500 parts per shift."
-  },
+  "statement": "For small batches, the operator refills one drawer while the robot empties the other.",
+  "buckets": ["conceptAndTechnology"],
   "appliesTo": ["AG-IT-003"],
   "appliesToMachine": ["RC-01"]
 }
@@ -343,11 +333,8 @@ After upload: `POST /records/CF-RC-01/complete`.
 ```json
 {
   "@type": "KnowledgeItem",
-  "itemType": "lesson learned",
-  "properties": {
-    "name": "Left drawer slide hits the fence",
-    "statement": "The left slide touches the safety fence when fully open."
-  },
+  "statement": "The left slide touches the safety fence when fully open.",
+  "buckets": ["safety", "problem"],
   "appliesToInstance": ["AI-2"]
 }
 ```
@@ -359,7 +346,8 @@ After upload: `POST /records/CF-RC-01/complete`.
 ```json
 {
   "@type": "Guideline",
-  "description": "Above 3 m width, transport becomes very expensive.",
+  "statement": "Transport costs increase sharply for loads wider than 3 m.",
+  "buckets": ["costAndTime"],
   "reference": "Logistics handbook"
 }
 ```

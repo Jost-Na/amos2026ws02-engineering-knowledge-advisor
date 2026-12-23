@@ -126,7 +126,7 @@ class RecordView(CamelModel):
 
 
 class RecordTree(CamelModel):
-    """Response of ``GET /records/{id}/tree``. Record with every record below it."""
+    """Response of ``GET /records/{id}/tree``. Record with records below it, up to 80 levels."""
 
     record: RecordNode = Field(description=FIELD_DESCRIPTION_RECORD)
     version: str = Field(description=FIELD_DESCRIPTION_VERSION)
@@ -148,7 +148,7 @@ class RecordTree(CamelModel):
 
 
 class RecordAncestors(CamelModel):
-    """Response of ``GET /records/{id}/ancestors``. Record with its parents up to the top."""
+    """Response of ``GET /records/{id}/ancestors``. Record with parents, up to 80 levels."""
 
     record: RecordNode = Field(description=FIELD_DESCRIPTION_RECORD)
     version: str = Field(description=FIELD_DESCRIPTION_VERSION)
@@ -176,13 +176,23 @@ class UploadForm(CamelModel):
     fields: dict[str, str] = Field(description="Form fields, sent before the file.")
 
 
+class OntologyEnumEntry(CamelModel):
+    id: str = Field(description="Case-sensitive value stored in records.")
+    display_name: str = Field(description=FIELD_DESCRIPTION_DISPLAY_NAME)
+    comment: str = Field(description=FIELD_DESCRIPTION_COMMENT)
+
+
 class OntologyProperty(CamelModel):
     """Property of an ontology class (``Ontology.describe``)."""
 
     range: str = Field(description="Local name of the range.")
     display_name: str = Field(description=FIELD_DESCRIPTION_DISPLAY_NAME)
     comment: str = Field(description=FIELD_DESCRIPTION_COMMENT)
-    enum: list[str] = Field(description="Allowed values, empty if any is allowed.")
+    enum: list[str] | list[OntologyEnumEntry] = Field(
+        description="Allowed strings or entries with an id and label. Empty if unrestricted."
+    )
+    multi_value: bool = Field(description="Whether the property takes a list.")
+    required: bool = Field(description="Whether at least one value is required.")
     link: bool = Field(description="The value is the id of a record.")
     edge: EdgeType | None = Field(
         description="Kind of link: parent (the record's parent) or simple. Null if the property is no link."
@@ -218,7 +228,7 @@ class OntologyClass(CamelModel):
 
 
 class OntologyDescription(CamelModel):
-    """Response of ``GET /ontology``."""
+    """Response of ``GET /ontology/schema``."""
 
     version: str = Field(description="Ontology content hash.")
     classes: dict[str, OntologyClass] = Field(description="Sorted by name.")
